@@ -1,5 +1,5 @@
 /* 단체 음료 주문 — 오프라인 캐시 (앱 껍데기만 캐시, 주문 데이터는 localStorage/시트) */
-var CACHE = 'coffee-order-v1.1.16';
+var CACHE = 'coffee-order-v1.1.17';
 var ASSETS = [
   './',
   'index.html',
