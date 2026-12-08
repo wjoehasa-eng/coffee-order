@@ -488,6 +488,8 @@
   function applyRemote(res) {
     if (!res || res.ok === false) throw new Error((res && res.error) || '불러오기 실패');
     if (!res.config) throw new Error('시트에 Config 탭이 없습니다.');
+    var prevCfg = (S.data && S.data.config) || {};
+    var scriptMode = !!S.sheetUrl && !S.fbMode;
     S.data = {
       config: res.config,
       orders: res.orders || [],
@@ -497,8 +499,9 @@
     };
     S.data.config.roster = S.data.config.roster || [];
     S.data.config.allowPass = parseAllowPass(res.config.allowPass);
-    S.data.config.deadline = String(res.config.deadline || '');
-    S.data.config.deadlineAt = String(res.config.deadlineAt || '');
+    /* 예전 시트(AppScript)는 마감 시각 항목이 없어 이 기기에 둔 값을 유지합니다 */
+    S.data.config.deadline = String(res.config.deadline || (scriptMode ? prevCfg.deadline : '') || '');
+    S.data.config.deadlineAt = String(res.config.deadlineAt || (scriptMode ? prevCfg.deadlineAt : '') || '');
     S.connected = true;
     /* 다음 방문부터는 시트를 기다리지 않고 이 저장분을 바로 그립니다 */
     saveLocal();
@@ -1567,6 +1570,7 @@
           }).join('') +
         '</div>' +
         '<p class="sub" style="margin:10px 2px 0;font-size:12px">마감 시각이 지나면 참여자 화면에 <b>마감됨</b>으로 보여요. 실제로 주문을 막으려면 위의 <b>주문 마감하기</b>를 눌러 주세요.</p>' +
+        (S.sheetUrl && !S.fbMode ? '<div class="note-card warn" style="margin-top:10px">지금은 <b>예전 구글 시트 연결</b>이라 마감 시각이 서버에 저장되지 않고 이 기기에만 적용돼요. 참여자 모두에게 보이게 하려면 <b>실시간 DB(Firebase)</b> 연결을 쓰세요.</div>' : '') +
       '</div>' +
       '<div class="sec-title">안 마심(패스) 옵션</div>' +
       '<div class="card">' +
