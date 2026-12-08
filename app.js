@@ -11,11 +11,13 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.1.0';
+  var APP_VERSION = '1.3.0';
+  var PASS_MENU = '안 마심 (패스)';
   var LS_DATA = 'coffee-order-v1';
   var LS_SHEET = 'coffee-order-sheet';
   var LS_SRC = 'coffee-order-src';       /* 저장분이 어느 채널의 것인지 */
   var LS_LASTTEMP = 'coffee-order-lasttemp';
+  var LS_LAST = 'coffee-order-last';     /* 이 브라우저에서 마지막으로 등록한 주문 */
 
   /* 쓰기 응답 본문이 길어 GET(JSONP) 주소로는 부담스러운 요청 */
   var LONG_ACTIONS = { roster: 1, menus: 1 };
@@ -37,6 +39,194 @@
   function newId() { return 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5); }
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
   function codeName() { return COMenu.brand(S.data.config.brand).name; }
+  function isPass(o) { return !!(o && o.menu === PASS_MENU); }
+  function parseAllowPass(v) { return !(v === false || v === 'false' || v === '0' || v === 0 || v === 'off'); }
+  function isPassAllowed(c) { c = c || (S.data && S.data.config); return parseAllowPass(c && c.allowPass); }
+
+  /* ── 마감 시각 (HH:MM, 선택) ───────────────────────────── */
+  function parseHM(v) {
+    var m = /^(\d{1,2}):(\d{2})$/.exec(String(v == null ? '' : v).trim());
+    if (!m) return null;
+    var h = Number(m[1]), mi = Number(m[2]);
+    if (h > 23 || mi > 59) return null;
+    return { h: h, m: mi, text: pad(h) + ':' + pad(mi) };
+  }
+  /* 마감 시점 — 관리자가 저장한 deadlineAt(ISO)을 먼저 쓰고,
+     없으면 deadline(HH:MM)을 오늘로 보고 이미 지난 시각이면 내일로 넘긴다 */
+  function deadlineDate(c) {
+    c = c || cfg();
+    if (c && c.deadlineAt) {
+      var d = new Date(c.deadlineAt);
+      if (!isNaN(d.getTime())) return d;
+    }
+    var hm = parseHM(c && c.deadline);
+    if (!hm) return null;
+    var t = new Date();
+    t.setHours(hm.h, hm.m, 0, 0);
+    if (t.getTime() < Date.now()) t.setDate(t.getDate() + 1);
+    return t;
+  }
+  function deadlineDayText(d) {
+    var t = new Date();
+    t.setHours(0, 0, 0, 0);
+    var day = new Date(d.getTime());
+    day.setHours(0, 0, 0, 0);
+    var diff = Math.round((day.getTime() - t.getTime()) / 86400000);
+    if (diff === 0) return '오늘';
+    if (diff === 1) return '내일';
+    return pad(day.getMonth() + 1) + '/' + pad(day.getDate());
+  }
+  function deadlineText(c) {
+    var d = deadlineDate(c);
+    if (!d) return '';
+    return deadlineDayText(d) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function remainLabel(c) {
+    var d = deadlineDate(c);
+    if (!d) return '';
+    var ms = d.getTime() - Date.now();
+    if (ms <= 0) return '마감됨';
+    var min = Math.ceil(ms / 60000);
+    if (min < 60) return '마감까지 ' + min + '분 남음';
+    var h = Math.floor(min / 60), m2 = min % 60;
+    return '마감까지 ' + h + '시간' + (m2 ? ' ' + m2 + '분' : '') + ' 남음';
+  }
+  function isDeadlineOver(c) {
+    var d = deadlineDate(c);
+    return !!(d && d.getTime() <= Date.now());
+  }
+  function deadlineLine(c) {
+    c = c || cfg();
+    var d = deadlineDate(c);
+    if (!d) return '';
+    if (d.getTime() <= Date.now()) return '⏰ 마감됨';
+    return '⏰ ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ' 마감 · ' + remainLabel(c);
+  }
+
+  /* ── 지난번 주문 (한 번에 다시 고르기) ──────────────────── */
+  function readLast() {
+    try {
+      var raw = localStorage.getItem(LS_LAST);
+      if (!raw) return null;
+      var o = JSON.parse(raw);
+      return (o && o.menu) ? o : null;
+    } catch (e) { return null; }
+  }
+  function writeLast(name, menu, temp) {
+    try {
+      localStorage.setItem(LS_LAST, JSON.stringify({ name: String(name || ''), menu: String(menu || ''), temp: String(temp || ''), ts: nowISO() }));
+    } catch (e) {}
+  }
+  function tempFor(item, want) {
+    if (!item) return want || '';
+    if (item.temp === 'hot') return 'HOT';
+    if (item.temp === 'ice') return 'ICE';
+    return (want === 'HOT' || want === 'ICE') ? want : 'ICE';
+  }
+  /* 이름으로 지난 메뉴 찾기 — ① 이 브라우저 마지막 주문 ② 지난 회차 기록 ③ 이번 회차 주문 */
+  function prevOrder(name) {
+    if (!name) return null;
+    var c = cfg();
+    var menu = resolvedMenu(c.brand);
+    function pick(menuName, wantTemp) {
+      var nm = String(menuName || '');
+      if (!nm) return null;
+      if (nm === PASS_MENU) return isPassAllowed(c) ? { menu: PASS_MENU, temp: '', itemId: '__pass__' } : null;
+      for (var i = 0; i < menu.items.length; i++) {
+        if (menu.items[i].name === nm) return { menu: nm, temp: tempFor(menu.items[i], wantTemp), itemId: menu.items[i].id };
+      }
+      return null;
+    }
+    var last = readLast();
+    if (last && last.name === name) {
+      var a = pick(last.menu, last.temp);
+      if (a) return a;
+    }
+    var hist = (S.data.history || []).slice().sort(function (x, y) {
+      return String(y.closedAt || '').localeCompare(String(x.closedAt || ''));
+    });
+    for (var h = 0; h < hist.length; h++) {
+      var os = hist[h].orders || [];
+      for (var j = 0; j < os.length; j++) {
+        if (String(os[j].name) === name) {
+          var b = pick(os[j].menu, os[j].temp);
+          if (b) return b;
+        }
+      }
+    }
+    var cur = orderOf(name);
+    if (cur) return pick(cur.menu, cur.temp);
+    return null;
+  }
+
+  /* ── 금액·정산 ────────────────────────────────────────── */
+  function priceMap(brand) {
+    var ov = (S.data.menus || {})[brand] || {};
+    return ov.prices || {};
+  }
+  function menuItemByName(brand, name) {
+    var menu = resolvedMenu(brand, true);
+    for (var i = 0; i < menu.items.length; i++) if (menu.items[i].name === name) return menu.items[i];
+    return null;
+  }
+  function priceKeyOf(brand, name) {
+    var it = menuItemByName(brand, name);
+    return it ? it.id : ('n:' + name);
+  }
+  function priceOf(brand, name) {
+    if (!name || name === PASS_MENU) return 0;
+    var it = menuItemByName(brand, name);
+    if (it && it.price) return Number(it.price) || 0;
+    var pm = priceMap(brand);
+    return Number(pm[priceKeyOf(brand, name)]) || 0;
+  }
+  function moneyStats(list) {
+    var c = cfg();
+    var rows = aggregate(list);
+    var total = 0, missing = [], names = {};
+    rows.forEach(function (r) {
+      r.price = priceOf(c.brand, r.menu);
+      r.amount = r.price * r.count;
+      total += r.amount;
+      if (!r.price) missing.push(r.menu);
+    });
+    (list || []).forEach(function (o) { if (!isPass(o) && o.name) names[o.name] = 1; });
+    var people = Object.keys(names).length;
+    var per = people ? Math.ceil(total / people) : 0;
+    return { rows: rows, total: total, people: people, per: per, missing: missing };
+  }
+  function won(n) { return (Number(n) || 0).toLocaleString('ko-KR') + '원'; }
+
+  var KO_CHO = ['ㄱ','ㄲ','ㄴ','ㄷ','ㄸ','ㄹ','ㅁ','ㅂ','ㅃ','ㅅ','ㅆ','ㅇ','ㅈ','ㅉ','ㅊ','ㅋ','ㅌ','ㅍ','ㅎ'];
+  function toChoseong(s) {
+    var out = '';
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      if (code >= 0xAC00 && code <= 0xD7A3) out += KO_CHO[Math.floor((code - 0xAC00) / 588)];
+      else out += s.charAt(i);
+    }
+    return out;
+  }
+  function matchKo(text, q) {
+    if (!q) return true;
+    var t = String(text || '').toLowerCase();
+    var ql = String(q).toLowerCase();
+    if (t.indexOf(ql) >= 0) return true;
+    if (!/[ㄱ-ㅎ]/.test(ql)) return false;
+    var cho = toChoseong(t);
+    var len = ql.length;
+    for (var i = 0; i <= t.length - len; i++) {
+      var ok = true;
+      for (var j = 0; j < len; j++) {
+        var qc = ql.charAt(j);
+        if (qc === t.charAt(i + j)) continue;
+        if (qc >= 'ㄱ' && qc <= 'ㅎ' && cho.charAt(i + j) === qc) continue;
+        ok = false; break;
+      }
+      if (ok) return true;
+    }
+    return false;
+  }
 
   function toast(msg) {
     var el = $('toast');
@@ -82,6 +272,9 @@
         roundName: todayMD() + ' ' + COMenu.brand(brand).name,
         brand: brand,
         status: 'open',
+        allowPass: true,
+        deadline: '',
+        deadlineAt: '',
         roster: [],
         updatedAt: nowISO()
       },
@@ -104,6 +297,9 @@
       d.menus = d.menus || {};
       d.history = d.history || [];
       d.config.roster = d.config.roster || [];
+      d.config.allowPass = parseAllowPass(d.config.allowPass);
+      d.config.deadline = String(d.config.deadline || '');
+      d.config.deadlineAt = String(d.config.deadlineAt || '');
       return d;
     } catch (e) { return null; }
   }
@@ -133,11 +329,12 @@
     }
 
     if (action === 'submit') {
-      if (d.config.status !== 'open') return { ok: false, error: 'closed' };
+      if (d.config.status !== 'open' && !p.force) return { ok: false, error: 'closed' };
       var name = String(p.name || '').trim();
       var menu = String(p.menu || '').trim();
       if (!name) return { ok: false, error: '이름이 없습니다.' };
       if (!menu) return { ok: false, error: '메뉴가 없습니다.' };
+      if (menu === PASS_MENU && !isPassAllowed(d.config) && !p.force) return { ok: false, error: 'pass_disabled' };
       var prev = null;
       d.orders = d.orders.filter(function (o) {
         if (o.name === name) { prev = o; return false; }
@@ -179,6 +376,12 @@
       ['roundName', 'brand', 'status'].forEach(function (k) {
         if (patch[k] != null) d.config[k] = String(patch[k]);
       });
+      if (patch.allowPass != null) d.config.allowPass = parseAllowPass(patch.allowPass);
+      if (patch.deadline !== undefined) {
+        var hmD = parseHM(patch.deadline);
+        d.config.deadline = hmD ? hmD.text : '';
+      }
+      if (patch.deadlineAt !== undefined) d.config.deadlineAt = String(patch.deadlineAt || '');
       if (patch.roundId) d.config.roundId = String(patch.roundId);
       d.config.updatedAt = nowISO();
       saveLocal();
@@ -226,6 +429,8 @@
       d.config.roundName = String(p.roundName || (todayMD() + ' ' + COMenu.brand(p.brand || d.config.brand).name));
       if (p.brand) d.config.brand = String(p.brand);
       d.config.status = 'open';
+      d.config.deadline = '';
+      d.config.deadlineAt = '';
       d.config.updatedAt = nowISO();
       saveLocal();
       return { ok: true, archived: archived ? archived.total : 0, config: clone(d.config) };
@@ -290,6 +495,9 @@
       history: res.history || (S.data && S.data.history) || []
     };
     S.data.config.roster = S.data.config.roster || [];
+    S.data.config.allowPass = parseAllowPass(res.config.allowPass);
+    S.data.config.deadline = String(res.config.deadline || '');
+    S.data.config.deadlineAt = String(res.config.deadlineAt || '');
     S.connected = true;
     /* 다음 방문부터는 시트를 기다리지 않고 이 저장분을 바로 그립니다 */
     saveLocal();
@@ -411,6 +619,9 @@
         roundName: String(cin.roundName || ''),
         brand: String(cin.brand || 'compose'),
         status: String(cin.status || 'open'),
+        allowPass: parseAllowPass(cin.allowPass),
+        deadline: String(cin.deadline || ''),
+        deadlineAt: String(cin.deadlineAt || ''),
         roster: Array.isArray(cin.roster) ? cin.roster.map(String) : [],
         updatedAt: String(cin.updatedAt || '')
       },
@@ -442,6 +653,9 @@
       roundName: todayMD() + ' ' + COMenu.brand('compose').name,
       brand: 'compose',
       status: 'open',
+      allowPass: true,
+      deadline: '',
+      deadlineAt: '',
       roster: [],
       updatedAt: nowISO()
     };
@@ -541,11 +755,12 @@
     var curOrders = (pre && pre.orders) ? pre.orders : orders();
 
     if (action === 'submit') {
-      if (c.status !== 'open') return Promise.resolve({ ok: false, error: 'closed' });
+      if (c.status !== 'open' && !p.force) return Promise.resolve({ ok: false, error: 'closed' });
       var name = String(p.name || '').trim();
       var menu = String(p.menu || '').trim();
       if (!name) return Promise.resolve({ ok: false, error: '이름이 없습니다.' });
       if (!menu) return Promise.resolve({ ok: false, error: '메뉴가 없습니다.' });
+      if (menu === PASS_MENU && !isPassAllowed(c) && !p.force) return Promise.resolve({ ok: false, error: 'pass_disabled' });
       var order = {
         name: name, menu: menu.slice(0, 60), temp: String(p.temp || '').slice(0, 4),
         note: String(p.note || '').slice(0, 100), ts: nowISO()
@@ -576,6 +791,12 @@
       ['roundName', 'brand', 'status'].forEach(function (k) {
         if (src[k] != null && src[k] !== '') patch[k] = String(src[k]);
       });
+      if (src.allowPass != null) patch.allowPass = parseAllowPass(src.allowPass);
+      if (src.deadline !== undefined) {
+        var hmF = parseHM(src.deadline);
+        patch.deadline = hmF ? hmF.text : '';
+      }
+      if (src.deadlineAt !== undefined) patch.deadlineAt = String(src.deadlineAt || '');
       if (src.roundId) patch.roundId = String(src.roundId);
       patch.updatedAt = nowISO();
       return fbReq('PATCH', 'config.json', patch).then(function () {
@@ -615,6 +836,9 @@
         roundName: String(p.roundName || (todayMD() + ' ' + brandName(p.brand || c.brand))).slice(0, 40),
         brand: String(p.brand || c.brand),
         status: 'open',
+        allowPass: isPassAllowed(c),
+        deadline: '',
+        deadlineAt: '',
         roster: c.roster || [],
         updatedAt: nowISO()
       };
@@ -678,6 +902,7 @@
 
   function errorText(m) {
     if (m === 'closed') return '주문이 마감됐어요';
+    if (m === 'pass_disabled') return '안 마심 선택이 비활성화되어 있어요';
     if (m === 'timeout' || m === 'network') return '연결을 확인해 주세요';
     if (m && m.indexOf('알 수 없는 action') >= 0) return '이 연결에서는 지원하지 않는 기능이에요';
     return m && m.length < 40 ? m : '저장하지 못했어요';
@@ -727,7 +952,7 @@
       render();
       if (live && !document.body.contains(hit)) hit = sameButton(hit, act);
     }
-    var restore = setBtnBusy(hit, '저장 중…');
+    var restore = setBtnBusy(hit, opts.busyLabel || '저장 중…');
 
     /* 3) 서버에 보내고, 결과가 오면 뒤에서 최신 시트와 맞춘다 */
     return api(action, p, snapshot).then(function (res) {
@@ -758,9 +983,9 @@
     return hit;
   }
 
-  function resolvedMenu(brandId) {
+  function resolvedMenu(brandId, includeHidden) {
     var ov = (S.data.menus || {})[brandId] || {};
-    return COMenu.resolve(brandId, ov);
+    return COMenu.resolve(brandId, ov, includeHidden);
   }
 
   function brandName(id) { return COMenu.brand(id).name; }
@@ -781,24 +1006,27 @@
     var unique = Object.keys(byName);
     var missing = roster.filter(function (n) { return !byName[n]; });
     var dup = unique.filter(function (n) { return byName[n] > 1; });
-    var A = orderList.length;                 /* 주문 잔 수 = 선택 완료 수(건) */
-    var U = unique.length;                    /* 실제 선택한 사람 수 */
+    var passCount = orderList.filter(isPass).length;
+    var A = orderList.length;                 /* 응답 수(건) */
+    var U = unique.length;                    /* 실제 응답한 사람 수 */
     var B = missing.length;
     var N = roster.length;
     return {
       N: N, A: A, B: B, U: U,
+      passCount: passCount,
       missing: missing,
       duplicates: dup,
       outsiders: outs,
       ok1: (N === A + B) && outs.length === 0,
       ok2: A === U,
-      totalCups: A
+      totalCups: A - passCount
     };
   }
 
   function aggregate(orderList) {
     var map = {};
     (orderList || []).forEach(function (o) {
+      if (isPass(o)) return;
       var temp = o.temp ? o.temp : '';
       var key = o.menu + '|' + temp;
       if (!map[key]) map[key] = { menu: o.menu, temp: temp, count: 0, names: [] };
@@ -816,16 +1044,17 @@
 
   function orderText(c, orderList) {
     var list = orderList || orders();
-    var agg = aggregate(list);
+    var drinks = list.filter(function (o) { return !isPass(o); });
+    var agg = aggregate(drinks);
     var lines = [];
-    lines.push('[' + (c ? c.roundName : cfg().roundName) + '] 총 ' + list.length + '잔');
+    lines.push('[' + (c ? c.roundName : cfg().roundName) + '] 총 ' + drinks.length + '잔');
     lines.push('');
     if (!agg.length) {
       lines.push('아직 주문이 없어요.');
     } else {
       agg.forEach(function (a) { lines.push(labelOf(a) + ' — ' + a.count + '잔'); });
     }
-    var noted = list.filter(function (o) { return o.note; });
+    var noted = drinks.filter(function (o) { return o.note; });
     if (noted.length) {
       lines.push('');
       lines.push('요청사항');
@@ -841,15 +1070,32 @@
     var c = cfg();
     var st = computeStats(c.roster, orders());
     var open = c.status === 'open';
+    var dl = deadlineLine(c);
     return '<div class="banner">' +
       '<div class="banner-body">' +
         '<div class="banner-round">' + esc(c.roundName) + ' · ' + (open ? '주문 받는 중' : '마감됨') + '</div>' +
         '<div class="banner-meta">' + esc(brandName(c.brand)) + ' · ' +
-          (compact ? '총 ' + st.totalCups + '잔' : st.A + '/' + c.roster.length + '명 선택') + '</div>' +
+          (compact ? ('총 ' + st.totalCups + '잔' + (st.passCount ? ' · 패스 ' + st.passCount + '명' : '')) : (st.U + '/' + c.roster.length + '명 완료')) + '</div>' +
+        (dl ? '<div class="banner-cd' + (isDeadlineOver(c) ? ' is-over' : '') + '" id="cd-line">' + esc(dl) + '</div>' : '') +
       '</div>' +
       '<span class="pill ' + (open ? 'open' : 'closed') + '"><span class="dot"></span>' +
         (open ? '받는 중' : '마감') + '</span>' +
     '</div>';
+  }
+
+  /* 마감 시각이 지나가면 배너의 남은 시간만 조용히 다시 적는다(화면 전체를 다시 그리지 않음) */
+  var tickTimer = null;
+  function startTick() {
+    if (tickTimer) return;
+    tickTimer = setInterval(function () {
+      var el = $('cd-line');
+      if (!el || !S.data) return;
+      var txt = deadlineLine(cfg());
+      if (el.textContent !== txt) {
+        el.textContent = txt;
+        el.className = (el.className.indexOf('menu-cd') >= 0 ? 'menu-cd' : 'banner-cd') + (isDeadlineOver(cfg()) ? ' is-over' : '');
+      }
+    }, 15000);
   }
 
   /* ── 렌더 ─────────────────────────────────────────────── */
@@ -956,7 +1202,7 @@
       return emptyCard('명단이 아직 없어요', '아래 버튼을 눌러 내 이름을 직접 적고 주문할 수 있어요.', '📋') +
         manualNameCardHTML(rawQ);
     }
-    var list = allNames.filter(function (n) { return !q || n.toLowerCase().indexOf(q) >= 0; });
+    var list = allNames.filter(function (n) { return matchKo(n, rawQ); });
     if (!list.length) {
       return emptyCard('명단에서 찾지 못했어요', '아래 버튼을 눌러 이름을 직접 적고 주문해 주세요.', '🔎') +
         manualNameCardHTML(rawQ);
@@ -964,9 +1210,14 @@
     return '<div class="name-grid">' + list.map(function (n) {
       var o = by[n];
       var out = !inRoster[n];
-      return '<button class="name-chip' + (o ? ' is-done' : '') + '" data-act="pick-name" data-name="' + esc(n) + '">' +
+      var pass = isPass(o);
+      var cls = o ? (pass ? ' is-pass' : ' is-done') : '';
+      var stText = o
+        ? (pass ? '✓ ' + PASS_MENU : '✓ ' + esc(o.menu) + (o.temp ? ' ' + o.temp : ''))
+        : '아직 선택 전';
+      return '<button class="name-chip' + cls + '" data-act="pick-name" data-name="' + esc(n) + '">' +
         '<span class="nm">' + esc(n) + (out ? ' <span class="tag-pop">명단 밖</span>' : '') + '</span>' +
-        '<span class="st">' + (o ? '✓ 선택 완료 · ' + esc(o.menu) + (o.temp ? ' ' + o.temp : '') : '아직 선택 전') + '</span>' +
+        '<span class="st">' + stText + '</span>' +
         '</button>';
     }).join('') + '</div>' + manualNameCardHTML('');
   }
@@ -976,15 +1227,30 @@
     var menu = resolvedMenu(c.brand);
     var u = S.u;
     var mine = orderOf(u.name);
+    var dl = deadlineLine(c);
     return '<div class="stepline"><button class="back" data-act="back" aria-label="뒤로">‹</button>' +
       '<span class="stepnum">2 / 3</span></div>' +
       '<h1 class="h1">' + esc(u.name) + '님, 무엇을 드릴까요?</h1>' +
       '<p class="sub">' + esc(brandName(c.brand)) + ' 메뉴 ' + menu.items.length + '종' +
         (mine ? ' · 지금 ' + esc(mine.menu) + (mine.temp ? ' ' + mine.temp : '') + ' 선택됨' : '') + '</p>' +
+      (dl ? '<div class="menu-cd' + (isDeadlineOver(c) ? ' is-over' : '') + '" id="cd-line">' + esc(dl) + '</div>' : '') +
+      lastCardHTML() +
       '<div class="input-wrap"><span class="ic">🔍</span>' +
         '<input id="menu-search" class="input" type="search" placeholder="메뉴 검색 (예: 아메리카노)" autocomplete="off" value="' + esc(S.mq) + '"></div>' +
       catTabsHTML(menu) +
-      '<div id="menu-list-wrap">' + menuListHTML(menu) + '</div>';
+      '<div id="menu-list-wrap">' + menuListHTML(menu) + '</div>' +
+      (isPassAllowed(c) ? '<button class="btn ghost" style="margin-top:14px" data-act="choose-pass">🙅 이번엔 안 마실래요 (패스)</button>' : '');
+  }
+
+  /* 지난번에 고른 메뉴가 있으면 한 번에 고르는 카드 */
+  function lastCardHTML() {
+    var p = prevOrder(S.u.name);
+    if (!p) return '';
+    return '<button class="last-order" data-act="use-last" data-menu="' + esc(p.menu) + '" data-temp="' + esc(p.temp) + '">' +
+      '<span class="lo-badge">⚡</span>' +
+      '<span class="lo-body"><span class="lo-title">지난번 메뉴 그대로 고르기</span>' +
+        '<span class="lo-sub">' + esc(p.menu) + (p.temp ? ' · ' + esc(p.temp) : '') + '</span></span>' +
+      '<span class="chev">›</span></button>';
   }
 
   function catTabsHTML(menu) {
@@ -997,12 +1263,12 @@
 
   function menuListHTML(menu) {
     menu = menu || resolvedMenu(cfg().brand);
-    var q = S.mq.trim().toLowerCase();
+    var rawQ = S.mq.trim();
     if (S.cat !== 'all' && S.cat !== 'pop' && !menu.cats.some(function (c) { return c.id === S.cat; })) S.cat = 'all';
     var items = menu.items.filter(function (it) {
+      if (rawQ) return matchKo(it.name, rawQ);
       if (S.cat === 'pop' && !it.pop) return false;
       if (S.cat !== 'all' && S.cat !== 'pop' && it.cat !== S.cat) return false;
-      if (q && it.name.toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
     if (!items.length) {
@@ -1037,8 +1303,8 @@
       '<div class="card"><div class="summary">' +
         '<div class="row"><span class="k">이름</span><span class="v">' + esc(S.u.name) + '</span></div>' +
         '<div class="divider"></div>' +
-        '<div class="row"><span class="k">메뉴</span><span class="v big">' + esc(d.menu || '') + '</span></div>' +
-        '<div class="row"><span class="k">온도</span><span class="v">' + esc(d.temp || '—') + '</span></div>' +
+        '<div class="row"><span class="k">' + (isPass(d) ? '선택' : '메뉴') + '</span><span class="v big">' + esc(d.menu || '') + '</span></div>' +
+        (isPass(d) ? '' : '<div class="row"><span class="k">온도</span><span class="v">' + esc(d.temp || '—') + '</span></div>') +
       '</div></div>' +
       '<div class="stack" style="margin-top:16px">' +
         '<button class="btn" data-act="submit">주문 등록</button>' +
@@ -1051,8 +1317,8 @@
     return '<div class="done-hero"><span class="done-check">✓</span>' +
         '<h1 class="h1">' + esc(S.u.name) + '님 주문이 등록됐어요</h1></div>' +
       '<div class="card"><div class="summary">' +
-        '<div class="row"><span class="k">메뉴</span><span class="v big">' + esc(d.menu || '') + '</span></div>' +
-        '<div class="row"><span class="k">온도</span><span class="v">' + esc(d.temp || '—') + '</span></div>' +
+        '<div class="row"><span class="k">' + (isPass(d) ? '선택' : '메뉴') + '</span><span class="v big">' + esc(d.menu || '') + '</span></div>' +
+        (isPass(d) ? '' : '<div class="row"><span class="k">온도</span><span class="v">' + esc(d.temp || '—') + '</span></div>') +
       '</div></div>' +
       '<div class="stack" style="margin-top:16px">' +
         '<button class="btn ghost" data-act="edit-again">내 주문 바꾸기</button>' +
@@ -1078,29 +1344,51 @@
     var c = cfg();
     var list = orders();
     var st = computeStats(c.roster, list);
-    var agg = aggregate(list);
+    var ms = moneyStats(list);
 
     var badge1 = st.outsiders.length
-      ? '<div class="badge"><span class="bi">✓</span><span>명단 ' + st.N + '명 + 명단 밖 ' + st.outsiders.length + '명 · 선택 ' + st.U + '명</span></div>'
+      ? '<div class="badge" style="justify-content:space-between;align-items:center">' +
+          '<span style="display:flex;gap:8px;align-items:flex-start"><span class="bi">✓</span><span>명단 ' + st.N + '명 + 명단 밖 ' + st.outsiders.length + '명 · 선택 ' + st.U + '명</span></span>' +
+          '<button class="btn xs white" data-act="clean" style="flex:0 0 auto">명단 밖 정리</button></div>'
       : (st.ok1
         ? '<div class="badge"><span class="bi">✓</span><span>총원 ' + st.N + '명 = 선택 완료 ' + st.A + '명 + 미선택 ' + st.B + '명</span></div>'
         : '<div class="badge bad"><span class="bi">⚠️</span><span>총원 ' + st.N + '명 ≠ 선택 ' + st.A + '명 + 미선택 ' + st.B + '명</span></div>');
+    var cupLabel = st.passCount
+      ? ('총 주문 ' + st.totalCups + '잔 + 패스 ' + st.passCount + '명 = 응답 ' + st.U + '명')
+      : ('총 주문 ' + st.totalCups + '잔 = 선택 완료 ' + st.U + '명');
     var badge2 = st.ok2
-      ? '<div class="badge"><span class="bi">✓</span><span>총 주문 ' + st.totalCups + '잔 = 선택 완료 ' + st.U + '명</span></div>'
-      : '<div class="badge bad"><span class="bi">⚠️</span><span>총 주문 ' + st.totalCups + '잔 ≠ 선택 완료 ' + st.U + '명' +
-        '<span class="bd">같은 이름의 주문이 ' + (st.totalCups - st.U) + '건 겹쳐 있어요</span></span></div>';
+      ? '<div class="badge"><span class="bi">✓</span><span>' + cupLabel + '</span></div>'
+      : '<div class="badge bad"><span class="bi">⚠️</span><span>응답 ' + st.A + '건 ≠ 응답자 ' + st.U + '명' +
+        '<span class="bd">같은 이름의 주문이 ' + (st.A - st.U) + '건 겹쳐 있어요</span></span></div>';
 
-    var aggRows = agg.length
-      ? '<table class="tbl"><thead><tr><th>메뉴</th><th class="num">수량</th></tr></thead><tbody>' +
-        agg.map(function (a) {
-          return '<tr><td class="nm">' + esc(labelOf(a)) + '</td><td class="num">' + a.count + '잔</td></tr>';
+    var aggRows = ms.rows.length
+      ? '<table class="tbl tbl-money"><thead><tr><th>메뉴</th><th class="num">수량</th><th class="num">단가</th><th class="num">금액</th></tr></thead><tbody>' +
+        ms.rows.map(function (a) {
+          return '<tr><td class="nm">' + esc(labelOf(a)) + '</td>' +
+            '<td class="num">' + a.count + '잔</td>' +
+            '<td class="num"><input class="pinput" type="text" inputmode="numeric" data-name="' + esc(a.menu) + '" value="' + (a.price ? a.price : '') + '" placeholder="0" aria-label="' + esc(a.menu) + ' 단가"></td>' +
+            '<td class="num amt">' + (a.price ? won(a.amount) : '<span class="dim">—</span>') + '</td></tr>';
         }).join('') + '</tbody></table>'
       : '<div class="empty"><span class="e-ic">☕</span>아직 주문이 없어요<div class="sub" style="margin-top:6px">참여자 링크를 보내 주문을 받아 보세요.</div></div>';
+
+    var settle =
+      '<div class="sec-title">정산 <span class="cnt">' + (ms.people || 0) + '명</span></div>' +
+      '<div class="card settle-card">' +
+        '<div class="kv"><span class="k">총 주문 금액</span><span class="v">' + won(ms.total) + '</span></div>' +
+        '<div class="kv"><span class="k">정산 인원 <span class="dim">(안 마심 ' + st.passCount + '명 제외)</span></span><span class="v">' + ms.people + '명 · ' + st.totalCups + '잔</span></div>' +
+        '<div class="divider"></div>' +
+        '<div class="settle-per"><span class="k">1인당</span><span class="v">' + (ms.per ? won(ms.per) : '—') + '</span></div>' +
+        '<p class="sub" style="margin:8px 2px 0;font-size:12px">' +
+          (!ms.people ? '주문이 들어오면 자동으로 계산돼요.' :
+            (ms.missing.length ? '단가가 없는 메뉴 ' + ms.missing.length + '종은 금액에 빠져 있어요. 위 표의 단가를 채워 주세요.' : '원 단위 올림이에요. 위 표에서 단가를 바로 고칠 수 있어요.')) +
+        '</p>' +
+      '</div>';
 
     var missing = st.missing.length
       ? '<div class="person-list">' + st.missing.map(function (n) {
           return '<div class="person miss"><div class="p-body"><div class="p-name">' + esc(n) + '</div>' +
-            '<div class="p-menu">아직 고르지 않았어요</div></div></div>';
+            '<div class="p-menu">아직 고르지 않았어요</div></div>' +
+            '<div class="p-tools"><button class="btn xs ghost" data-act="adm-edit" data-name="' + esc(n) + '">대리 주문</button></div></div>';
         }).join('') + '</div>'
       : '<div class="empty" style="padding:8px"><span class="e-ic">🎉</span>모두 골랐어요</div>';
 
@@ -1124,11 +1412,18 @@
         '<div class="stat-cell blue"><div class="n">' + st.U + '</div><div class="l">선택 완료</div></div>' +
         '<div class="stat-cell"><div class="n">' + st.B + '</div><div class="l">미선택</div></div>' +
       '</div></div>' +
+      '<div class="stack" style="margin-top:12px">' +
+        '<button class="btn" data-act="copy-notice">📢 단톡방 안내 복사</button>' +
+      '</div>' +
       '<div class="sec-title">메뉴별 합계 <span class="cnt">' + st.totalCups + '잔</span></div>' +
       '<div class="card">' + aggRows +
-        '<button class="btn ghost" style="margin-top:14px" data-act="copy-order">📋 주문서 복사</button>' +
+        '<div class="btn-row" style="margin-top:14px">' +
+          '<button class="btn ghost" data-act="copy-order">📋 주문서 복사</button>' +
+          '<button class="btn ghost" data-act="prices">₩ 단가 입력</button>' +
+        '</div>' +
         '<pre class="order-box" id="order-text">' + esc(orderText(c, list)) + '</pre>' +
       '</div>' +
+      settle +
       '<div class="sec-title">미선택 <span class="cnt">' + st.missing.length + '명</span></div>' +
       '<div class="card card-tight">' + missing + '</div>' +
       '<div class="sec-title">선택 완료 <span class="cnt">' + list.length + '건</span></div>' +
@@ -1162,11 +1457,13 @@
   function menuEditorHTML() {
     var c = cfg();
     var brand = S.editorBrand || c.brand;
-    var menu = resolvedMenu(brand);
+    var menu = resolvedMenu(brand, true);
     var ov = (S.data.menus || {})[brand] || {};
     var removed = ov.removed || [];
     var renamed = ov.renamed || {};
     var added = (ov.added || []).map(function (x) { return x.id; });
+    var visibleCount = menu.items.filter(function (it) { return !it.hidden; }).length;
+    var hiddenCount = menu.items.length - visibleCount;
 
     var groups = menu.cats.map(function (cat) {
       var its = menu.items.filter(function (it) { return it.cat === cat.id; });
@@ -1179,9 +1476,11 @@
             '<div class="p-body"><div class="p-name" style="' + (hidden ? 'text-decoration:line-through;color:#B0B8C1' : '') + '">' +
               esc(it.name) + (renamed[it.id] ? ' <span class="tag-pop">수정됨</span>' : '') +
               (added.indexOf(it.id) >= 0 ? ' <span class="tag-pop">추가</span>' : '') + '</div>' +
-              '<div class="p-menu">' + (it.temp === 'both' ? 'HOT / ICE' : it.temp.toUpperCase()) + '</div></div>' +
+              '<div class="p-menu">' + (it.temp === 'both' ? 'HOT / ICE' : it.temp.toUpperCase()) +
+                (it.price ? ' · ' + won(it.price) : ' · <span class="dim">단가 없음</span>') + '</div></div>' +
             '<div class="p-tools">' +
               '<button class="btn xs ghost" data-act="edit-menu" data-id="' + esc(it.id) + '">이름·온도</button>' +
+              '<button class="btn xs ghost" data-act="edit-price" data-name="' + esc(it.name) + '">단가</button>' +
               '<button class="btn xs ghost" data-act="toggle-menu" data-id="' + esc(it.id) + '">' + (hidden ? '보이기' : '숨김') + '</button>' +
               (added.indexOf(it.id) >= 0 ? '<button class="btn xs danger" data-act="del-menu" data-id="' + esc(it.id) + '">삭제</button>' : '') +
             '</div></div>';
@@ -1207,7 +1506,7 @@
         '<select class="select" id="editor-brand">' + COMenu.order.map(function (b) {
           return '<option value="' + b + '"' + (b === brand ? ' selected' : '') + '>' + esc(COMenu.brand(b).name) + '</option>';
         }).join('') + '</select>' +
-        '<p class="sub" style="margin:10px 2px 0;font-size:12px">메뉴 ' + menu.items.length + '종 · 숨김 ' + removed.length + '종 · 추가 ' + added.length + '종</p>' +
+        '<p class="sub" style="margin:10px 2px 0;font-size:12px">노출 ' + visibleCount + '종 · 숨김 ' + hiddenCount + '종 · 추가 ' + added.length + '종</p>' +
       '</div>' +
       '<div class="sec-title">메뉴 추가</div>' +
       '<div class="card">' +
@@ -1226,6 +1525,7 @@
 
   function roundHTML() {
     var c = cfg();
+    var passOn = isPassAllowed(c);
     var hist = (S.data.history || []).slice(0, 10);
     return '<div class="card"><button class="btn ghost" data-act="tab" data-tab="roster">👥 명단 관리 (' + c.roster.length + '명)</button></div>' +
       '<div class="card">' +
@@ -1250,6 +1550,30 @@
         '<button class="btn' + (c.status === 'open' ? '' : ' ghost') + '" data-act="toggle-status">' +
           (c.status === 'open' ? '주문 마감하기' : '다시 주문 받기') + '</button>' +
       '</div>' +
+      '<div class="sec-title">마감 시각 (선택)</div>' +
+      '<div class="card">' +
+        '<div class="kv" style="padding:0 0 10px"><span class="k">참여자 화면 표시</span>' +
+          '<span class="v">' + (deadlineDate(c) ? esc(deadlineText(c)) + ' · ' + esc(remainLabel(c)) : '<span class="dim">설정 안 함</span>') + '</span></div>' +
+        '<div class="btn-row">' +
+          '<input id="deadline-at" class="input plain" type="time" value="' + (parseHM(c.deadline) ? parseHM(c.deadline).text : '') + '" style="flex:1" aria-label="마감 시각">' +
+          '<button class="btn sm" data-act="save-deadline" style="flex:0 0 auto">저장</button>' +
+          (deadlineDate(c) ? '<button class="btn sm ghost" data-act="clear-deadline" style="flex:0 0 auto">지우기</button>' : '') +
+        '</div>' +
+        '<div class="chip-row" style="margin-top:10px">' +
+          [30, 60, 120].map(function (m) {
+            return '<button class="chip-btn" data-act="quick-deadline" data-min="' + m + '">' +
+              (m < 60 ? m + '분 뒤' : (m / 60) + '시간 뒤') + '</button>';
+          }).join('') +
+        '</div>' +
+        '<p class="sub" style="margin:10px 2px 0;font-size:12px">마감 시각이 지나면 참여자 화면에 <b>마감됨</b>으로 보여요. 실제로 주문을 막으려면 위의 <b>주문 마감하기</b>를 눌러 주세요.</p>' +
+      '</div>' +
+      '<div class="sec-title">안 마심(패스) 옵션</div>' +
+      '<div class="card">' +
+        '<div class="kv" style="padding:0 0 12px"><span class="k">참여자 \'안 마심\' 선택</span>' +
+          '<span class="v" style="color:' + (passOn ? '#00B26B' : '#8B95A1') + '">' + (passOn ? '사용 중' : '비활성화됨') + '</span></div>' +
+        '<button class="btn' + (passOn ? ' ghost' : '') + '" data-act="toggle-pass">' +
+          (passOn ? '안 마심 비활성화하기' : '안 마심 다시 허용하기') + '</button>' +
+      '</div>' +
       '<div class="sec-title">새 주문 열기</div>' +
       '<div class="card">' +
         '<button class="btn" data-act="new-round">＋ 새 주문 열기 (라운드 전환)</button>' +
@@ -1258,13 +1582,16 @@
       '<div class="sec-title">링크</div>' +
       '<div class="card"><div class="stack">' +
         '<button class="btn" data-act="copy-user-link">🔗 참여자 링크 복사</button>' +
+        '<button class="btn ghost" data-act="show-qr">📱 주문 링크 QR</button>' +
+        '<button class="btn ghost" data-act="copy-notice">📢 단톡방 안내 복사</button>' +
         '<button class="btn ghost" data-act="copy-admin-link">🔐 관리자 링크 복사</button>' +
       '</div></div>' +
       '<div class="sec-title">저장 연결 (선택)</div>' +
       '<div class="card">' +
         (S.sheetUrl
           ? '<div class="kv"><span class="k">상태</span><span class="v" style="color:#00B26B">' +
-              (S.fbMode ? '✓ 실시간 연결됨' : '✓ 구글 시트 연결됨') + '</span></div>'
+              (S.fbMode ? '✓ 실시간 연결됨' : '✓ 구글 시트 연결됨') + '</span></div>' +
+            '<button class="btn ghost sm" style="margin-top:8px;width:100%" data-act="disconnect">연결 해제 / 주소 변경</button>'
           : '<div class="note-card warn">아직 연결하지 않았어요. 지금은 이 브라우저에만 저장돼요.</div>' +
             '<input id="sheet-url" class="input plain" style="margin-top:10px" placeholder="https://….firebasedatabase.app/ch/…">' +
             '<button class="btn" style="margin-top:10px" data-act="connect">연결</button>') +
@@ -1358,13 +1685,15 @@
   }
 
   function openAdminEdit(name) {
-    var o = orderOf(name) || { menu: '', temp: 'ICE', note: '' };
+    var existing = orderOf(name);
+    var o = existing || { menu: '', temp: 'ICE', note: '' };
     S.editTemp = o.temp || '';
     var menu = resolvedMenu(cfg().brand);
-    openSheet(sheetTitle(esc(name) + '님 주문 수정', '오입력이 있으면 바로 고쳐 주세요.') +
+    openSheet(sheetTitle(esc(name) + (existing ? '님 주문 수정' : '님 대리 주문'),
+        existing ? '오입력이 있으면 바로 고쳐 주세요.' : '메뉴와 온도를 입력하면 대신 등록해요.') +
       '<div class="field"><label>메뉴</label>' +
-        '<input id="edit-menu" class="input plain" value="' + esc(o.menu) + '" list="edit-menu-list" maxlength="50">' +
-        '<datalist id="edit-menu-list">' + menu.items.map(function (it) {
+        '<input id="edit-menu" class="input plain" value="' + esc(o.menu) + '" list="edit-menu-list" maxlength="50" placeholder="메뉴 이름 입력 또는 선택">' +
+        '<datalist id="edit-menu-list">' + (isPassAllowed() ? '<option value="' + esc(PASS_MENU) + '">' : '') + menu.items.map(function (it) {
           return '<option value="' + esc(it.name) + '">';
         }).join('') + '</datalist></div>' +
       '<div class="field"><label>온도</label><div class="seg">' +
@@ -1388,6 +1717,76 @@
       '<button class="btn" data-act="do-new-round">새로 열기</button></div>');
   }
 
+  /* 단톡방에 그대로 붙여넣을 안내문 */
+  function noticeText() {
+    var c = cfg();
+    var lines = [];
+    lines.push('☕ ' + c.roundName + ' 음료 주문');
+    lines.push('· 카페: ' + brandName(c.brand));
+    if (deadlineDate(c)) {
+      lines.push('· 마감: ' + deadlineText(c) + (isDeadlineOver(c) ? ' (마감됨)' : ' · ' + remainLabel(c)));
+    }
+    lines.push('');
+    lines.push('👉 ' + participantLink());
+    lines.push('');
+    lines.push('이름을 누르고 메뉴만 고르면 끝나요. (30초)');
+    return lines.join('\n');
+  }
+
+  function openNotice() {
+    var txt = noticeText();
+    copyText(txt, '단톡방 안내문을 복사했어요 — 카톡방에 붙여넣으세요');
+    openSheet(sheetTitle('📢 단톡방 안내문', '이미 복사됐어요. 카톡방에 붙여넣기만 하면 돼요.') +
+      '<pre class="order-box" id="notice-text">' + esc(txt) + '</pre>' +
+      '<div class="sheet-actions"><button class="btn ghost" data-act="sheet-close">닫기</button>' +
+      '<button class="btn" data-act="copy-notice-again">다시 복사</button></div>');
+  }
+
+  /* 메뉴 단가 입력 — 취합 화면의 표에서 바로 고칠 수도 있고, 여기서 한 번에 넣을 수도 있다 */
+  function openPrices(names) {
+    var c = cfg();
+    var list = (names && names.length) ? names : moneyStats(orders()).rows.map(function (r) { return r.menu; });
+    if (!list.length) { toast('먼저 주문을 받아 주세요'); return; }
+    openSheet(sheetTitle('₩ 메뉴 단가', '이 브랜드 메뉴판에 저장해서 다음 회차에도 그대로 써요.') +
+      '<div class="price-sheet">' +
+        list.map(function (nm, i) {
+          return '<div class="price-row"><span class="pr-name">' + esc(nm) + '</span>' +
+            '<span class="pr-input"><input id="price-' + i + '" class="pinput" type="text" inputmode="numeric" data-name="' + esc(nm) + '" value="' + (priceOf(c.brand, nm) || '') + '" placeholder="0" aria-label="' + esc(nm) + ' 단가"><span class="pr-unit">원</span></span></div>';
+        }).join('') +
+      '</div>' +
+      '<div class="note-card">0으로 두면 그 메뉴는 금액에서 빠져요.</div>' +
+      '<div class="sheet-actions"><button class="btn ghost" data-act="sheet-close">취소</button>' +
+      '<button class="btn" data-act="save-prices">저장</button></div>');
+  }
+
+  function setPrice(name, val) {
+    var brand = cfg().brand;
+    var ov = currentOv(brand);
+    var key = priceKeyOf(brand, name);
+    var n = Math.max(0, Math.round(Number(String(val == null ? '' : val).replace(/[^0-9]/g, '')) || 0));
+    if (n) ov.prices[key] = n; else delete ov.prices[key];
+    return saveMenuOv(brand, ov);
+  }
+
+  /* 주문 링크 QR — 교무실·회의실 화면에서 그대로 스캔 */
+  function openQR() {
+    var link = participantLink();
+    var svg = qrSVG(link, 'M') || qrSVG(link, 'L');
+    if (!svg) {
+      openSheet(sheetTitle('📱 주문 링크 QR', '링크가 너무 길어 QR로 담지 못했어요. 링크 복사를 이용해 주세요.') +
+        '<div class="qr-link">' + esc(link) + '</div>' +
+        '<div class="sheet-actions"><button class="btn ghost" data-act="sheet-close">닫기</button>' +
+        '<button class="btn" data-act="copy-qr-link">🔗 링크 복사</button></div>');
+      return;
+    }
+    openSheet('<div class="qr-head"><h2 id="sheet-title">📱 주문 링크 QR</h2>' +
+        '<p class="sheet-sub">휴대폰 카메라로 스캔하면 주문 화면이 바로 열려요.</p></div>' +
+      '<div class="qr-wrap">' + svg + '</div>' +
+      '<div class="qr-link">' + esc(link.replace(/^https?:\/\//, '')) + '</div>' +
+      '<div class="sheet-actions"><button class="btn ghost" data-act="sheet-close">닫기</button>' +
+      '<button class="btn" data-act="copy-qr-link">🔗 링크 복사</button></div>');
+  }
+
   /* ── 동작 ─────────────────────────────────────────────── */
   function pickName(name) {
     var c = cfg();
@@ -1398,12 +1797,20 @@
     else openConfirmPerson(name);
   }
 
+  function setStep(step, push) {
+    S.u.step = step;
+    if (push !== false && window.history && history.pushState) {
+      try { history.pushState({ coStep: step }, '', location.href); } catch (e) {}
+    }
+    window.scrollTo(0, 0);
+  }
+
   function startOrder(name) {
     S.u.name = name || S.u.name;
-    S.u.step = 'menu';
     S.mq = '';
     S.cat = 'all';
     closeSheet();
+    setStep('menu', true);
     render();
   }
 
@@ -1417,44 +1824,43 @@
 
   function saveDraft(draft) {
     S.u.draft = draft;
-    S.u.step = 'confirm';
     closeSheet();
+    setStep('confirm', true);
     render();
   }
 
-  /* 등록 — 화면은 바로 '등록됐어요'로 넘기고, 서버 응답이 실패하면 되돌립니다 */
+  /* 등록 — 서버 저장이 확인된 뒤 '등록됐어요' 화면으로 넘겨 유실을 막습니다 */
   function doSubmit(btn) {
     var d = S.u.draft;
     if (!d || S.busy) return;
     if (cfg().status !== 'open') { toast('주문이 마감됐어요'); openClosedBlocked(S.u.name, orderOf(S.u.name)); return; }
+    if (isPass(d) && !isPassAllowed()) { toast('안 마심 선택이 비활성화되어 있어요'); setStep('menu', false); render(); return; }
     var who = S.u.name;
-    var draft = d;
     mutate('submit', { name: who, menu: d.menu, temp: d.temp, note: '' }, btn, {
       deferRender: true,
+      busyLabel: '등록 중…',
       onError: function (err) {
-        if (S.u.name !== who || S.u.step !== 'done') return;   /* 이미 다음 단계로 갔으면 건드리지 않음 */
-        S.u.step = 'confirm';
-        S.u.draft = draft;
+        if (String(err) === 'pass_disabled') { setStep('menu', false); render(); return; }
         render();
         if (String(err) === 'closed') openClosedBlocked(who, orderOf(who));
       }
     }).then(function (res) {
       if (!res) return;
-      S.u.step = 'done';
+      writeLast(who, d.menu, d.temp);
+      setStep('done', true);
       render();
     });
-    S.u.step = 'done';
-    render();
   }
 
   function goBack() {
-    if (S.u.step === 'menu') { S.u.step = 'pick'; render(); return; }
-    if (S.u.step === 'confirm') { S.u.step = 'menu'; render(); }
+    if (S.u.step === 'menu') { setStep('pick', false); render(); return; }
+    if (S.u.step === 'confirm') { setStep('menu', false); render(); }
   }
 
   function resetFlow() {
     S.u = { step: 'pick', name: '', draft: null };
     S.nq = '';
+    setStep('pick', false);
     render();
   }
 
@@ -1476,18 +1882,37 @@
     } else fallback();
   }
 
-  function pageBase() {
-    return location.origin + location.pathname.replace(/(?:index|admin)\.html$/, '');
+  function baseHrefNoQuery() {
+    return location.href.split(/[?#]/)[0];
   }
   function participantLink() {
-    return pageBase() + '?v=2' + (S.sheetUrl ? '#s=' + encodeURIComponent(S.sheetUrl) : '');
+    var hash = S.sheetUrl ? '#s=' + encodeURIComponent(S.sheetUrl) : '';
+    var href = baseHrefNoQuery();
+    if (/-admin(-single)?(-v\d+)?\.html$/i.test(href)) {
+      return href.replace(/-admin((-single)?(-v\d+)?\.html)$/i, '$1') + '?v=2' + hash;
+    }
+    if (/\/admin\.html$/i.test(href)) {
+      return href.replace(/\/admin\.html$/i, '/') + '?v=2' + hash;
+    }
+    if (/\/index\.html$/i.test(href)) {
+      return href.replace(/\/index\.html$/i, '/') + '?v=2' + hash;
+    }
+    return href + '?v=2' + hash;
   }
   function adminLink() {
-    return pageBase() + 'admin.html' + (S.sheetUrl ? '#s=' + encodeURIComponent(S.sheetUrl) : '');
+    var hash = S.sheetUrl ? '#s=' + encodeURIComponent(S.sheetUrl) : '';
+    var href = baseHrefNoQuery();
+    if (/-admin(-single)?(-v\d+)?\.html$/i.test(href) || /\/admin\.html$/i.test(href)) {
+      return href + hash;
+    }
+    if (/(-single)?(-v\d+)?\.html$/i.test(href) && !/\/index\.html$/i.test(href)) {
+      return href.replace(/((-single)?(-v\d+)?\.html)$/i, '-admin$1') + hash;
+    }
+    return href.replace(/\/(?:index\.html)?$/i, '/') + 'admin.html' + hash;
   }
 
   function parseBulk(text) {
-    return String(text || '').split(/[\n,;\t]+/).map(function (s) { return s.trim(); })
+    return String(text || '').split(/[\r\n,;\t]+/).map(function (s) { return s.trim(); })
       .filter(function (s) { return s.length > 0 && s.length <= 20; });
   }
 
@@ -1542,8 +1967,318 @@
     return {
       removed: (ov && ov.removed ? ov.removed : []).slice(),
       renamed: Object.assign({}, (ov && ov.renamed) || {}),
+      temps: Object.assign({}, (ov && ov.temps) || {}),
+      prices: Object.assign({}, (ov && ov.prices) || {}),
       added: (ov && ov.added ? ov.added.map(function (x) { return Object.assign({}, x); }) : [])
     };
+  }
+
+  /* ── QR 코드 (외부 CDN·라이브러리 없이 순수 JS) ────────────
+   * 바이트 모드 · 버전 1~10 · 오류정정 L/M · 마스크 8종 중 점수가 가장 낮은 것
+   * 관리자 화면의 주문 링크를 교무실·회의실 화면에 띄워 바로 스캔하는 용도입니다.
+   */
+  var QR = (function () {
+    var ECC_CODEWORDS = {
+      L: [0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18],
+      M: [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26]
+    };
+    var ECC_BLOCKS = {
+      L: [0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4],
+      M: [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5]
+    };
+    var ALIGN = [
+      [], [], [6, 18], [6, 22], [6, 26], [6, 30],
+      [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50]
+    ];
+    var ECL_BITS = { L: 1, M: 0, Q: 3, H: 2 };
+    var MAX_VER = 10;
+
+    function rawModules(ver) {
+      var r = (16 * ver + 128) * ver + 64;
+      if (ver >= 2) {
+        var n = Math.floor(ver / 7) + 2;
+        r -= (25 * n - 10) * n - 55;
+        if (ver >= 7) r -= 36;
+      }
+      return r;
+    }
+    function totalCodewords(ver) { return Math.floor(rawModules(ver) / 8); }
+
+    function utf8(s) {
+      var out = [], i, c;
+      s = String(s);
+      for (i = 0; i < s.length; i++) {
+        c = s.charCodeAt(i);
+        if (c < 0x80) out.push(c);
+        else if (c < 0x800) out.push(0xC0 | (c >> 6), 0x80 | (c & 63));
+        else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+          var lo = s.charCodeAt(i + 1);
+          var cp = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+          out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+          i++;
+        } else out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
+      return out;
+    }
+
+    function gfMul(x, y) {
+      var z = 0;
+      for (var i = 7; i >= 0; i--) {
+        z = (z << 1) ^ ((z >>> 7) * 0x11D);
+        z ^= ((y >>> i) & 1) * x;
+      }
+      return z & 0xFF;
+    }
+    function rsDivisor(degree) {
+      var result = [], i, j;
+      for (i = 0; i < degree - 1; i++) result.push(0);
+      result.push(1);
+      var root = 1;
+      for (i = 0; i < degree; i++) {
+        for (j = 0; j < result.length; j++) {
+          result[j] = gfMul(result[j], root);
+          if (j + 1 < result.length) result[j] ^= result[j + 1];
+        }
+        root = gfMul(root, 0x02);
+      }
+      return result;
+    }
+    function rsRemainder(data, divisor) {
+      var result = [], i;
+      for (i = 0; i < divisor.length; i++) result.push(0);
+      for (i = 0; i < data.length; i++) {
+        var factor = data[i] ^ result.shift();
+        result.push(0);
+        for (var j = 0; j < result.length; j++) result[j] ^= gfMul(divisor[j], factor);
+      }
+      return result;
+    }
+
+    function codewords(ver, ecl, data) {
+      var blocks = ECC_BLOCKS[ecl][ver];
+      var eccLen = ECC_CODEWORDS[ecl][ver];
+      var raw = totalCodewords(ver);
+      var shortCount = blocks - raw % blocks;
+      var shortLen = Math.floor(raw / blocks);
+      var div = rsDivisor(eccLen);
+      var out = [], i, j, k = 0;
+      var chunks = [];
+      for (i = 0; i < blocks; i++) {
+        var datLen = shortLen - eccLen + (i < shortCount ? 0 : 1);
+        var dat = data.slice(k, k + datLen);
+        k += datLen;
+        var ecc = rsRemainder(dat, div);
+        if (i < shortCount) dat = dat.concat([0]);
+        chunks.push(dat.concat(ecc));
+      }
+      for (i = 0; i < chunks[0].length; i++) {
+        for (j = 0; j < chunks.length; j++) {
+          if (i !== shortLen - eccLen || j >= shortCount) out.push(chunks[j][i]);
+        }
+      }
+      return out;
+    }
+
+    function makeMatrix(ver, ecl, cw) {
+      var size = ver * 4 + 17;
+      var mod = [], fn = [], x, y, i, j;
+      for (y = 0; y < size; y++) {
+        mod.push([]);
+        fn.push([]);
+        for (x = 0; x < size; x++) { mod[y].push(false); fn[y].push(false); }
+      }
+      function setF(px, py, dark) {
+        if (px < 0 || py < 0 || px >= size || py >= size) return;
+        mod[py][px] = !!dark;
+        fn[py][px] = true;
+      }
+      function finder(cx, cy) {
+        for (var dy = -4; dy <= 4; dy++) {
+          for (var dx = -4; dx <= 4; dx++) {
+            var dist = Math.max(Math.abs(dx), Math.abs(dy));
+            setF(cx + dx, cy + dy, dist !== 2 && dist !== 4);
+          }
+        }
+      }
+      for (i = 0; i < size; i++) { setF(6, i, i % 2 === 0); setF(i, 6, i % 2 === 0); }
+      finder(3, 3);
+      finder(size - 4, 3);
+      finder(3, size - 4);
+      var ap = ALIGN[ver] || [];
+      for (i = 0; i < ap.length; i++) {
+        for (j = 0; j < ap.length; j++) {
+          if ((i === 0 && j === 0) || (i === 0 && j === ap.length - 1) || (i === ap.length - 1 && j === 0)) continue;
+          for (var dy2 = -2; dy2 <= 2; dy2++) {
+            for (var dx2 = -2; dx2 <= 2; dx2++) {
+              setF(ap[i] + dx2, ap[j] + dy2, Math.max(Math.abs(dx2), Math.abs(dy2)) !== 1);
+            }
+          }
+        }
+      }
+      if (ver >= 7) {
+        var rem = ver;
+        for (i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
+        var vbits = (ver << 12) | rem;
+        for (i = 0; i < 18; i++) {
+          var bit = ((vbits >>> i) & 1) !== 0;
+          var a = size - 11 + i % 3, b = Math.floor(i / 3);
+          setF(a, b, bit);
+          setF(b, a, bit);
+        }
+      }
+      /* 형식 정보 자리를 먼저 비워 둔다(마스크 확정 전 임시값) — 데이터가 침범하지 않도록 */
+      drawFormat(mod, fn, size, ecl, 0);
+      /* 데이터 배치 (2칸 폭 지그재그, 위로/아래로) */
+      var idx = 0;
+      for (var right = size - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        for (var vert = 0; vert < size; vert++) {
+          for (j = 0; j < 2; j++) {
+            x = right - j;
+            var upward = ((right + 1) & 2) === 0;
+            y = upward ? size - 1 - vert : vert;
+            if (!fn[y][x] && idx < cw.length * 8) {
+              mod[y][x] = ((cw[idx >>> 3] >>> (7 - (idx & 7))) & 1) !== 0;
+              idx++;
+            }
+          }
+        }
+      }
+      return { size: size, mod: mod, fn: fn };
+    }
+
+    function applyMask(mod, fn, size, mask) {
+      for (var y = 0; y < size; y++) {
+        for (var x = 0; x < size; x++) {
+          if (fn[y][x]) continue;
+          var inv;
+          switch (mask) {
+            case 0: inv = (x + y) % 2 === 0; break;
+            case 1: inv = y % 2 === 0; break;
+            case 2: inv = x % 3 === 0; break;
+            case 3: inv = (x + y) % 3 === 0; break;
+            case 4: inv = (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0; break;
+            case 5: inv = (x * y) % 2 + (x * y) % 3 === 0; break;
+            case 6: inv = ((x * y) % 2 + (x * y) % 3) % 2 === 0; break;
+            default: inv = ((x + y) % 2 + (x * y) % 3) % 2 === 0; break;
+          }
+          if (inv) mod[y][x] = !mod[y][x];
+        }
+      }
+    }
+
+    function drawFormat(mod, fn, size, ecl, mask) {
+      var data = (ECL_BITS[ecl] << 3) | mask;
+      var rem = data;
+      for (var i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+      var bits = ((data << 10) | rem) ^ 0x5412;
+      function bit(n) { return ((bits >>> n) & 1) !== 0; }
+      function set(px, py, v) { mod[py][px] = v; fn[py][px] = true; }
+      for (i = 0; i <= 5; i++) set(8, i, bit(i));
+      set(8, 7, bit(6));
+      set(8, 8, bit(7));
+      set(7, 8, bit(8));
+      for (i = 9; i < 15; i++) set(14 - i, 8, bit(i));
+      for (i = 0; i < 8; i++) set(size - 1 - i, 8, bit(i));
+      for (i = 8; i < 15; i++) set(8, size - 15 + i, bit(i));
+      set(8, size - 8, true);
+    }
+
+    function penalty(mod, size) {
+      var score = 0, x, y, run, dark = 0, v;
+      for (y = 0; y < size; y++) {
+        run = 1;
+        for (x = 1; x < size; x++) {
+          if (mod[y][x] === mod[y][x - 1]) { run++; if (run === 5) score += 3; else if (run > 5) score += 1; }
+          else run = 1;
+        }
+        run = 1;
+        for (x = 1; x < size; x++) {
+          if (mod[x][y] === mod[x - 1][y]) { run++; if (run === 5) score += 3; else if (run > 5) score += 1; }
+          else run = 1;
+        }
+      }
+      for (y = 0; y < size; y++) {
+        for (x = 0; x < size; x++) if (mod[y][x]) dark++;
+      }
+      for (y = 0; y < size - 1; y++) {
+        for (x = 0; x < size - 1; x++) {
+          v = mod[y][x];
+          if (v === mod[y][x + 1] && v === mod[y + 1][x] && v === mod[y + 1][x + 1]) score += 3;
+        }
+      }
+      var pct = dark * 100 / (size * size);
+      score += Math.floor(Math.abs(pct - 50) / 5) * 10;
+      return score;
+    }
+
+    function encode(text, ecl) {
+      ecl = ECL_BITS[ecl] ? ecl : (ecl === 'M' ? 'M' : 'M');
+      var bytes = utf8(text);
+      var ver = 0, need = 0, capBits = 0;
+      for (var v = 1; v <= MAX_VER; v++) {
+        var ccBits = v < 10 ? 8 : 16;
+        need = 4 + ccBits + bytes.length * 8;
+        capBits = (totalCodewords(v) - ECC_CODEWORDS[ecl][v] * ECC_BLOCKS[ecl][v]) * 8;
+        if (need <= capBits) { ver = v; break; }
+      }
+      if (!ver) return null;
+
+      var bits = [], i;
+      function push(val, len) { for (var k = len - 1; k >= 0; k--) bits.push((val >>> k) & 1); }
+      push(4, 4);
+      push(bytes.length, ver < 10 ? 8 : 16);
+      for (i = 0; i < bytes.length; i++) push(bytes[i], 8);
+      var term = Math.min(4, capBits - bits.length);
+      push(0, term > 0 ? term : 0);
+      while (bits.length % 8 !== 0) bits.push(0);
+      var cw = [];
+      for (i = 0; i < bits.length; i += 8) {
+        var b = 0;
+        for (var k = 0; k < 8; k++) b = (b << 1) | bits[i + k];
+        cw.push(b);
+      }
+      var pad = [0xEC, 0x11], p = 0;
+      while (cw.length * 8 < capBits) cw.push(pad[p++ % 2]);
+
+      var all = codewords(ver, ecl, cw);
+      var base = makeMatrix(ver, ecl, all);
+      var best = null, bestScore = Infinity;
+      for (var mask = 0; mask < 8; mask++) {
+        var m2 = base.mod.map(function (r) { return r.slice(); });
+        var f2 = base.fn.map(function (r) { return r.slice(); });
+        applyMask(m2, f2, base.size, mask);
+        drawFormat(m2, f2, base.size, ecl, mask);
+        var sc = penalty(m2, base.size);
+        if (sc < bestScore) { bestScore = sc; best = m2; }
+      }
+      return { size: base.size, modules: best, version: ver, ecl: ecl };
+    }
+
+    return { encode: encode };
+  })();
+
+  /* QR을 SVG로 — 화면·인쇄 모두 또렷한 벡터 */
+  function qrSVG(text, ecl) {
+    var qr = null;
+    try { qr = QR.encode(text, ecl || 'M'); } catch (e) { qr = null; }
+    if (!qr) return null;
+    var n = qr.size, quiet = 4, dim = n + quiet * 2;
+    var parts = [];
+    for (var y = 0; y < n; y++) {
+      var x = 0;
+      while (x < n) {
+        if (!qr.modules[y][x]) { x++; continue; }
+        var run = 1;
+        while (x + run < n && qr.modules[y][x + run]) run++;
+        parts.push('M' + (x + quiet) + ' ' + (y + quiet) + 'h' + run + 'v1h-' + run + 'z');
+        x += run;
+      }
+    }
+    return '<svg class="qr-svg" viewBox="0 0 ' + dim + ' ' + dim + '" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges" role="img" aria-label="주문 링크 QR 코드">' +
+      '<rect width="' + dim + '" height="' + dim + '" fill="#FFFFFF"/>' +
+      '<path d="' + parts.join('') + '" fill="#0B0F14"/>' +
+      '</svg>';
   }
 
   /* ── 이벤트 ───────────────────────────────────────────── */
@@ -1599,13 +2334,25 @@
         break;
       }
       case 'choose': chooseItem(t.getAttribute('data-id')); break;
+      case 'choose-pass': {
+        if (!isPassAllowed()) { toast('안 마심 선택이 비활성화되어 있어요'); render(); break; }
+        saveDraft({ menu: PASS_MENU, temp: '', note: '', itemId: '__pass__' });
+        break;
+      }
+      case 'use-last': {
+        var lm = t.getAttribute('data-menu') || '';
+        if (!lm) break;
+        if (lm === PASS_MENU && !isPassAllowed()) { toast('안 마심 선택이 비활성화되어 있어요'); break; }
+        saveDraft({ menu: lm, temp: t.getAttribute('data-temp') || '', note: '', itemId: '' });
+        break;
+      }
       case 'set-temp': setTemp(t.getAttribute('data-temp')); break;
       case 'pick-save': {
         saveDraft({ menu: S.pickItem.name, temp: S.pickTemp, note: '', itemId: S.pickItem.id });
         break;
       }
       case 'submit': doSubmit(t); break;
-      case 'edit-again': S.u.step = 'menu'; render(); break;
+      case 'edit-again': setStep('menu', true); render(); break;
       case 'reset': resetFlow(); break;
 
       /* 공통 */
@@ -1613,9 +2360,9 @@
         if (navigator.serviceWorker && navigator.serviceWorker.getRegistration) {
           navigator.serviceWorker.getRegistration().then(function (r) {
             if (r) return r.update().catch(function () {});
-          }).catch(function () {}).finally(function () { refresh(true); });
+          }).catch(function () {}).finally(function () { refresh(false); });
         } else {
-          refresh(true);
+          refresh(false);
         }
         break;
       }
@@ -1630,7 +2377,7 @@
         render();
         break;
       }
-      case 'tab': S.tab = t.getAttribute('data-tab'); render(); break;
+      case 'tab': S.tab = t.getAttribute('data-tab'); window.scrollTo(0, 0); render(); break;
 
       /* 관리자 — 주문 */
       case 'adm-edit': openAdminEdit(name); break;
@@ -1641,7 +2388,8 @@
         var et = S.editTemp == null ? (orderOf(name) || {}).temp : S.editTemp;
         var en = ($('edit-note') && $('edit-note').value || '').trim();
         closeSheet();
-        mutate('submit', { name: name, menu: em, temp: et || '', note: en.slice(0, 100) });
+        if (em === PASS_MENU) et = '';
+        mutate('submit', { name: name, menu: em, temp: et || '', note: en.slice(0, 100), force: 1 });
         break;
       }
       case 'adm-del': {
@@ -1659,6 +2407,25 @@
       case 'copy-order': {
         var txt = $('order-text') ? $('order-text').textContent : orderText(cfg(), orders());
         copyText(txt, '주문서를 복사했어요 — 카톡·배달앱에 붙여넣으세요');
+        break;
+      }
+      case 'copy-notice': openNotice(); break;
+      case 'copy-notice-again': copyText(noticeText(), '다시 복사했어요'); break;
+      case 'show-qr': openQR(); break;
+      case 'copy-qr-link': copyText(participantLink(), '주문 링크를 복사했어요'); break;
+      case 'prices': openPrices(); break;
+      case 'save-prices': {
+        var brandS = cfg().brand;
+        var ovS = currentOv(brandS);
+        var fields = document.querySelectorAll('.price-sheet .pinput');
+        for (var fi = 0; fi < fields.length; fi++) {
+          var nmS = fields[fi].getAttribute('data-name');
+          var valS = Math.max(0, Math.round(Number(String(fields[fi].value).replace(/[^0-9]/g, '')) || 0));
+          var keyS = priceKeyOf(brandS, nmS);
+          if (valS) ovS.prices[keyS] = valS; else delete ovS.prices[keyS];
+        }
+        closeSheet();
+        saveMenuOv(brandS, ovS).then(function (res) { if (res) toast('단가를 저장했어요'); });
         break;
       }
       case 'copy-history': {
@@ -1710,7 +2477,7 @@
       case 'edit-menu': {
         var idm = t.getAttribute('data-id');
         var bm = S.editorBrand || cfg().brand;
-        var menuM = resolvedMenu(bm);
+        var menuM = resolvedMenu(bm, true);
         var itm = null;
         menuM.items.forEach(function (x) { if (x.id === idm) itm = x; });
         if (!itm) break;
@@ -1734,6 +2501,7 @@
           b.classList.toggle('on', b.getAttribute('data-temp') === S.editMenuTemp);
         });
         break;
+      case 'edit-price': openPrices([name]); break;
       case 'save-menu-edit': {
         var idE = t.getAttribute('data-id');
         var nmE = ($('menu-name') && $('menu-name').value || '').trim();
@@ -1747,10 +2515,9 @@
           var base = COMenu.brand(bE).items.filter(function (x) { return x.id === idE; })[0];
           var baseName = base ? base.name : '';
           if (nmE === baseName) delete ovE.renamed[idE]; else ovE.renamed[idE] = nmE;
-          if (base && base.temp !== S.editMenuTemp) {
-            /* 기본 온도를 바꾸는 경우: 숨기고 같은 메뉴를 추가 항목으로 넣는다 */
-            ovE.removed.push(idE);
-            ovE.added.push({ id: 'x-' + idE, name: nmE, cat: base.cat, temp: S.editMenuTemp });
+          if (base) {
+            if (S.editMenuTemp === base.temp) delete ovE.temps[idE];
+            else ovE.temps[idE] = S.editMenuTemp;
           }
         }
         closeSheet();
@@ -1774,8 +2541,8 @@
         break;
       }
       case 'reset-menu': {
-        askConfirm('기본 메뉴판으로 되돌릴까요?', '이 브랜드의 이름 수정·메뉴 추가·숨김이 모두 지워져요.', '되돌리기', function () {
-          saveMenuOv(S.editorBrand || cfg().brand, { removed: [], renamed: {}, added: [] })
+        askConfirm('기본 메뉴판으로 되돌릴까요?', '이 브랜드의 이름 수정·메뉴 추가·숨김·단가가 모두 지워져요.', '되돌리기', function () {
+          saveMenuOv(S.editorBrand || cfg().brand, { removed: [], renamed: {}, temps: {}, added: [] })
             .then(function (res) { if (res) toast('기본 메뉴판으로 되돌렸어요'); });
         }, true);
         break;
@@ -1806,13 +2573,53 @@
         });
         break;
       }
+      case 'toggle-pass': {
+        var nextPass = !isPassAllowed();
+        mutate('config', { patch: { allowPass: nextPass } }).then(function (res) {
+          if (res) toast(nextPass ? '안 마심 선택을 허용했어요' : '안 마심 선택을 비활성화했어요');
+        });
+        break;
+      }
+      case 'save-deadline': {
+        var dv = ($('deadline-at') && $('deadline-at').value || '').trim();
+        var hm = parseHM(dv);
+        if (!hm) { toast('마감 시각을 골라 주세요'); break; }
+        var target = new Date();
+        target.setHours(hm.h, hm.m, 0, 0);
+        if (target.getTime() <= Date.now()) target.setDate(target.getDate() + 1);
+        mutate('config', { patch: { deadline: hm.text, deadlineAt: target.toISOString() } }).then(function (res) {
+          if (res) toast(hm.text + ' 마감으로 설정했어요');
+        });
+        break;
+      }
+      case 'clear-deadline': {
+        mutate('config', { patch: { deadline: '', deadlineAt: '' } }).then(function (res) {
+          if (res) toast('마감 시각을 지웠어요');
+        });
+        break;
+      }
+      case 'quick-deadline': {
+        var mins = Number(t.getAttribute('data-min')) || 30;
+        var tgt = new Date(Date.now() + mins * 60000);
+        tgt.setSeconds(0, 0);
+        var text = pad(tgt.getHours()) + ':' + pad(tgt.getMinutes());
+        if ($('deadline-at')) $('deadline-at').value = text;
+        mutate('config', { patch: { deadline: text, deadlineAt: tgt.toISOString() } }).then(function (res) {
+          if (res) toast(text + ' 마감으로 설정했어요');
+        });
+        break;
+      }
       case 'new-round': openNewRound(); break;
       case 'do-new-round': {
         var nrn = ($('new-round-name') && $('new-round-name').value || '').trim();
         closeSheet();
-        mutate('newRound', { roundName: nrn, brand: cfg().brand }).then(function (res) {
-          if (res) toast('새 회차를 열었어요');
-        });
+        var runNewRound = function () {
+          mutate('newRound', { roundName: nrn, brand: cfg().brand }).then(function (res) {
+            if (res) toast('새 회차를 열었어요');
+          });
+        };
+        if (S.sheetUrl) backendLoad().then(runNewRound, runNewRound);
+        else runNewRound();
         break;
       }
       case 'copy-user-link': {
@@ -1859,6 +2666,23 @@
         });
         break;
       }
+      case 'disconnect': {
+        askConfirm('저장 연결을 해제할까요?',
+          '서버 데이터는 그대로 남고, 이 브라우저의 연결만 끊어져요.\n다른 주소를 다시 연결할 수 있어요.',
+          '연결 해제', function () {
+            if (S.es) { try { S.es.close(); } catch (e) {} S.es = null; S.streamOn = false; }
+            S.sheetUrl = '';
+            S.fbMode = false;
+            S.connected = false;
+            try { localStorage.removeItem(LS_SHEET); localStorage.removeItem(LS_SRC); } catch (e) {}
+            if (location.hash && location.hash.indexOf('s=') >= 0) {
+              try { history.replaceState(history.state, '', location.pathname + location.search); } catch (e) {}
+            }
+            render();
+            toast('연결을 해제했어요');
+          }, true);
+        break;
+      }
     }
   });
 
@@ -1867,6 +2691,14 @@
       S.editorBrand = e.target.value;
       S.tab = 'menu';
       render();
+      return;
+    }
+    /* 취합 표에서 바로 고친 단가 */
+    if (e.target && e.target.classList && e.target.classList.contains('pinput') && !e.target.closest('.price-sheet')) {
+      var nmP = e.target.getAttribute('data-name');
+      var vP = Math.max(0, Math.round(Number(String(e.target.value).replace(/[^0-9]/g, '')) || 0));
+      e.target.value = vP ? String(vP) : '';
+      setPrice(nmP, vP).then(function (res) { if (res) toast(vP ? '단가를 저장했어요' : '단가를 지웠어요'); });
     }
   });
 
@@ -1880,27 +2712,58 @@
       S.mq = el.value;
       var mw = $('menu-list-wrap');
       if (mw) mw.innerHTML = menuListHTML();
-    } else if (el.id === 'editor-brand') {
-      S.editorBrand = el.value;
-      render();
     }
   });
 
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && !$('sheet').hidden) closeSheet();
     if (e.key === 'Enter') {
-      if (e.target.id === 'roster-name') {
+      var map = {
+        'roster-name': '[data-act="add-roster"]',
+        'manual-name': '[data-act="pick-manual-name"]',
+        'round-name': '[data-act="save-round-name"]',
+        'new-menu-name': '[data-act="add-menu"]',
+        'new-round-name': '[data-act="do-new-round"]',
+        'sheet-url': '[data-act="connect"]',
+        'menu-name': '[data-act="save-menu-edit"]',
+        'edit-menu': '[data-act="save-admin-edit"]',
+        'deadline-at': '[data-act="save-deadline"]'
+      };
+      var sel = map[e.target.id];
+      if (sel) {
         e.preventDefault();
-        var b = document.querySelector('[data-act="add-roster"]');
-        if (b) b.click();
-      }
-      if (e.target.id === 'menu-name' || e.target.id === 'edit-menu') {
-        e.preventDefault();
-        var s = document.querySelector('[data-act="save-menu-edit"],[data-act="save-admin-edit"]');
-        if (s) s.click();
+        var btn = document.querySelector(sel);
+        if (btn) btn.click();
       }
     }
   });
+
+  window.addEventListener('popstate', function (e) {
+    if (!$('sheet').hidden) closeSheet();
+    if (S.mode !== 'user') return;
+    var st = (e.state && e.state.coStep) || 'pick';
+    if (st === 'confirm' && !S.u.draft) st = S.u.name ? 'menu' : 'pick';
+    if ((st === 'menu' || st === 'done') && !S.u.name) st = 'pick';
+    S.u.step = st;
+    window.scrollTo(0, 0);
+    render();
+  });
+
+  function resyncBackground() {
+    if (!S.sheetUrl || S.busy) return;
+    if (S.fbMode && (!S.es || S.es.readyState === 2 || !S.streamOn)) {
+      if (S.es) { try { S.es.close(); } catch (e) {} S.es = null; S.streamOn = false; }
+      startStream();
+    }
+    var before = S.data ? JSON.stringify(S.data) : '';
+    backendLoad().then(function () {
+      if (S.data && JSON.stringify(S.data) !== before) renderSoon(60);
+    }).catch(function () {});
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') resyncBackground();
+  });
+  window.addEventListener('online', resyncBackground);
 
   /* ── 시작 ─────────────────────────────────────────────── */
   function readParams() {
@@ -1920,10 +2783,10 @@
   }
 
   function refresh(silent) {
-    if (!S.sheetUrl) { render(); if (silent) toast('최신 상태로 다시 그렸어요'); return Promise.resolve(); }
+    if (!S.sheetUrl) { render(); if (!silent) toast('최신 상태로 다시 그렸어요'); return Promise.resolve(); }
     return backendLoad().then(function () {
       render();
-      if (!silent) toast('최신 상태로 불려왔어요');
+      if (!silent) toast('최신 상태로 불러왔어요');
       return true;
     }).catch(function () {
       if (!silent) toast('불러오지 못했어요');
@@ -1937,7 +2800,10 @@
     try { stored = localStorage.getItem(LS_SHEET) || ''; } catch (e) {}
     S.sheetUrl = String(p.s || stored || '').trim();
     if (S.sheetUrl) { try { localStorage.setItem(LS_SHEET, S.sheetUrl); } catch (e) {} }
-    S.canAdmin = !!(window.__COFFEE_ADMIN_ENTRY || p.admin === '1' || p.admin === 'true');
+    S.canAdmin = !window.__COFFEE_USER_ONLY && !!(window.__COFFEE_ADMIN_ENTRY || p.admin === '1' || p.admin === 'true');
+    if (window.history && history.replaceState) {
+      try { history.replaceState({ coStep: 'pick' }, '', location.href); } catch (e) {}
+    }
     S.mode = S.canAdmin ? 'admin' : 'user';
     S.fbMode = isFbUrl(S.sheetUrl);
 
@@ -1955,6 +2821,7 @@
     }
 
     render();
+    startTick();
 
     if (S.sheetUrl) {
       backendLoad().then(function () {
@@ -1996,7 +2863,16 @@
     orderOf: orderOf,
     refresh: refresh,
     safeKey: safeKey,
-    applyPatch: applyPatch
+    applyPatch: applyPatch,
+    /* v1.3.0 */
+    deadlineLine: deadlineLine,
+    deadlineText: deadlineText,
+    remainLabel: remainLabel,
+    noticeText: noticeText,
+    moneyStats: moneyStats,
+    priceOf: priceOf,
+    prevOrder: prevOrder,
+    qrSVG: qrSVG
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

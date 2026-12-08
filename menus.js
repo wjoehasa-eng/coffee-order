@@ -7,8 +7,9 @@
  *   both = HOT / ICE 모두 가능
  *   hot  = HOT 전용
  *   ice  = ICE 전용
- * pop  = 많이 찾는 메뉴(화면에서 '인기' 표시)
- * memo = 화면에 작게 붙는 설명
+ * pop   = 많이 찾는 메뉴(화면에서 '인기' 표시)
+ * memo  = 화면에 작게 붙는 설명
+ * price = 대표 가격(원, 선택) — 비워 두면 관리자 화면에서 단가를 입력합니다
  */
 (function () {
   'use strict';
@@ -34,6 +35,7 @@
     if (opt) {
       if (opt.pop) o.pop = 1;
       if (opt.memo) o.memo = opt.memo;
+      if (opt.price) o.price = Number(opt.price) || 0;
     }
     return o;
   }
@@ -86,8 +88,8 @@
 
       item('cp-icetea', '복숭아 아이스티', TEA, 'ice', { pop: 1 }),
       item('cp-grapefruit-tea', '자몽허니블랙티', TEA, 'both'),
-      item('cp-chamomile', '캐모마일', TEA, 'hot'),
-      item('cp-peppermint', '페퍼민트', TEA, 'hot'),
+      item('cp-chamomile', '캐모마일', TEA, 'both'),
+      item('cp-peppermint', '페퍼민트', TEA, 'both'),
       item('cp-earlgrey', '얼그레이', TEA, 'both'),
       item('cp-yuja', '유자차', TEA, 'both'),
       item('cp-lemon-tea', '레몬차', TEA, 'both'),
@@ -155,10 +157,10 @@
       item('mg-yuja', '유자차', TEA, 'both'),
       item('mg-lemon-tea', '레몬차', TEA, 'both'),
       item('mg-grapefruit-tea2', '자몽차', TEA, 'both'),
-      item('mg-chamomile', '캐모마일', TEA, 'hot'),
-      item('mg-peppermint', '페퍼민트', TEA, 'hot'),
-      item('mg-earlgrey', '얼그레이', TEA, 'hot'),
-      item('mg-greentea-tea', '녹차', TEA, 'hot'),
+      item('mg-chamomile', '캐모마일', TEA, 'both'),
+      item('mg-peppermint', '페퍼민트', TEA, 'both'),
+      item('mg-earlgrey', '얼그레이', TEA, 'both'),
+      item('mg-greentea-tea', '녹차', TEA, 'both'),
 
       item('mg-ade', '메가에이드', ADE, 'ice'),
       item('mg-lemon-ade', '레몬에이드', ADE, 'ice'),
@@ -226,9 +228,9 @@
 
       item('pk-icetea', '아이스티', TEA, 'ice', { pop: 1 }),
       item('pk-grapefruit-tea', '자몽티', TEA, 'ice'),
-      item('pk-chamomile', '캐모마일', TEA, 'hot'),
-      item('pk-peppermint', '페퍼민트', TEA, 'hot'),
-      item('pk-earlgrey', '얼그레이', TEA, 'hot'),
+      item('pk-chamomile', '캐모마일', TEA, 'both'),
+      item('pk-peppermint', '페퍼민트', TEA, 'both'),
+      item('pk-earlgrey', '얼그레이', TEA, 'both'),
 
       item('pk-grapefruit-ade', '자몽에이드', ADE, 'ice'),
       item('pk-peach-ade', '복숭아에이드', ADE, 'ice'),
@@ -266,22 +268,46 @@
     brands: brands,
     order: ORDER,
     brand: function (id) { return brands[id] || brands.compose; },
-    /* 편집자가 바꾼 내용(숨김·이름변경·추가)을 기본 메뉴판 위에 얹는다 */
-    resolve: function (brandId, ov) {
+    /* 편집자가 바꾼 내용(숨김·이름변경·온도변경·단가·추가)을 기본 메뉴판 위에 얹는다 */
+    resolve: function (brandId, ov, includeHidden) {
       var base = brands[brandId] || brands.compose;
       ov = ov || {};
       var removed = ov.removed || [];
       var renamed = ov.renamed || {};
+      var temps = ov.temps || {};
+      var prices = ov.prices || {};
       var cats = base.cats.slice();
-      var items = base.items.filter(function (it) { return removed.indexOf(it.id) < 0; })
-        .map(function (it) {
-          if (!renamed[it.id]) return it;
-          return { id: it.id, name: renamed[it.id], cat: it.cat, temp: it.temp, pop: it.pop, memo: it.memo, renamed: 1 };
+      var items = [];
+      base.items.forEach(function (it) {
+        var isHidden = removed.indexOf(it.id) >= 0;
+        if (isHidden && !includeHidden) return;
+        items.push({
+          id: it.id,
+          name: renamed[it.id] || it.name,
+          cat: it.cat,
+          temp: temps[it.id] || it.temp,
+          price: prices[it.id] != null ? (Number(prices[it.id]) || 0) : (it.price || 0),
+          pop: it.pop,
+          memo: it.memo,
+          renamed: renamed[it.id] ? 1 : 0,
+          hidden: isHidden ? 1 : 0
         });
+      });
       (ov.added || []).forEach(function (it) {
         if (!it || !it.name) return;
+        var isHidden = removed.indexOf(it.id) >= 0;
+        if (isHidden && !includeHidden) return;
         if (!cats.some(function (c) { return c.id === it.cat; })) cats.push({ id: it.cat, name: it.cat });
-        items.push({ id: it.id, name: it.name, cat: it.cat, temp: it.temp || 'both', added: 1, memo: it.memo });
+        items.push({
+          id: it.id,
+          name: it.name,
+          cat: it.cat,
+          temp: it.temp || 'both',
+          price: prices[it.id] != null ? (Number(prices[it.id]) || 0) : (it.price || 0),
+          added: 1,
+          memo: it.memo,
+          hidden: isHidden ? 1 : 0
+        });
       });
       return { id: base.id, name: (ov.name || base.name), cats: cats, items: items };
     }

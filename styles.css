@@ -321,6 +321,9 @@ textarea.input {
 .name-chip.is-done { background: var(--blue-weak); box-shadow: none; }
 .name-chip.is-done .nm { color: var(--blue-dark); }
 .name-chip.is-done .st { color: var(--blue); }
+.name-chip.is-pass { background: #EEF1F4; box-shadow: none; }
+.name-chip.is-pass .nm { color: var(--ink-2); }
+.name-chip.is-pass .st { color: var(--gray); }
 
 /* ── 메뉴판 ───────────────────────────────────────────── */
 .stepline {
@@ -687,6 +690,7 @@ textarea.input {
   font-size: 13.5px;
   font-weight: 600;
   letter-spacing: -0.02em;
+  white-space: pre-line;
 }
 .sheet .field { margin-bottom: 14px; }
 .sheet .field > label {
@@ -772,4 +776,129 @@ textarea.input {
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
+}
+
+/* ── v1.3.0 · 마감 시각 · 지난 메뉴 · 정산 · QR ─────────────── */
+
+/* 마감 카운트다운 */
+.banner-cd,
+.menu-cd {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 6px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: var(--blue-weak);
+  color: var(--blue-dark);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.menu-cd { margin: -2px 0 12px; }
+.banner-cd.is-over,
+.menu-cd.is-over { background: var(--red-weak); color: var(--red); }
+
+/* 지난번 메뉴 그대로 고르기 */
+.last-order {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 2px 0 14px;
+  padding: 14px 16px;
+  border: 1px solid #D6E6FF;
+  border-radius: 18px;
+  background: linear-gradient(180deg, #EDF5FF 0%, #E2EEFF 100%);
+  box-shadow: 0 1px 2px rgba(49, 130, 246, .10), 0 10px 22px rgba(49, 130, 246, .10);
+  text-align: left;
+}
+.last-order:active { transform: scale(.99); }
+.lo-badge { font-size: 21px; line-height: 1; }
+.lo-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.lo-title { font-size: 14.5px; font-weight: 800; color: var(--blue-dark); letter-spacing: -0.02em; }
+.lo-sub {
+  font-size: 13px; font-weight: 700; color: var(--ink-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.last-order .chev { color: var(--blue); }
+
+/* 금액·정산 */
+.tbl-money th, .tbl-money td { padding: 9px 2px; }
+.tbl-money td.nm { max-width: 132px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pinput {
+  width: 76px;
+  height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--line-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 800;
+  text-align: right;
+}
+.pinput::placeholder { color: var(--gray-2); font-weight: 700; }
+.pinput:focus { outline: none; background: #fff; box-shadow: 0 0 0 1.5px var(--blue) inset; }
+.dim { color: var(--gray-2); font-weight: 700; }
+.settle-per { display: flex; align-items: baseline; justify-content: space-between; margin: 2px 0 0; }
+.settle-per .k { font-size: 14px; font-weight: 800; color: var(--ink-2); }
+.settle-per .v { font-size: 26px; font-weight: 900; letter-spacing: -0.04em; color: var(--blue-dark); }
+
+/* 마감 빠른 선택 칩 */
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip-btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--line-2);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.chip-btn:active { background: var(--blue-weak); color: var(--blue-dark); }
+
+/* QR 모달 */
+.qr-head { margin-bottom: 2px; }
+.qr-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 10px 0 12px;
+  padding: 14px;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.qr-svg { display: block; width: min(320px, 72vw); height: auto; }
+.qr-link {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--line-2);
+  color: var(--gray);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: center;
+  word-break: break-all;
+}
+
+/* 단가 입력 시트 */
+.price-sheet { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px; }
+.price-row { display: flex; align-items: center; gap: 10px; }
+.pr-name {
+  flex: 1; min-width: 0;
+  font-size: 14px; font-weight: 700;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pr-input { display: flex; align-items: center; gap: 6px; }
+.pr-input .pinput { width: 96px; height: 40px; font-size: 15px; }
+.pr-unit { font-size: 12.5px; font-weight: 800; color: var(--gray); }
+
+@media (max-width: 400px) {
+  .tbl-money th, .tbl-money td { font-size: 12.5px; padding: 8px 1px; }
+  .tbl-money td.nm { max-width: 92px; }
+  .pinput { width: 60px; padding: 0 6px; font-size: 12.5px; }
+  .settle-per .v { font-size: 24px; }
 }
