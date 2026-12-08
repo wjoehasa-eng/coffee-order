@@ -100,7 +100,8 @@
     var d = deadlineDate(c);
     if (!d) return '';
     if (d.getTime() <= Date.now()) return '⏰ 마감됨';
-    return '⏰ ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ' 마감 · ' + remainLabel(c);
+    var day = deadlineDayText(d);
+    return '⏰ ' + (day === '오늘' ? '' : day + ' ') + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ' 마감 · ' + remainLabel(c);
   }
 
   /* ── 지난번 주문 (한 번에 다시 고르기) ──────────────────── */
